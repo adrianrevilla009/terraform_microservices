@@ -1,0 +1,615 @@
+/**
+ * EJEMPLO DE DESPLIEGUE DE MICROSERVICIO EN KUBERNETES
+ * 
+ * Este archivo muestra cómo desplegar un microservicio completo en Kubernetes
+ * con todas las mejores prácticas: health checks, recursos, autoscaling, etc.
+ * 
+ * Estructura:
+ * 1. Namespace
+ * 2. ConfigMap (configuración)
+ * 3. Secret (credenciales)
+ * 4. Deployment (la aplicación)
+ * 5. Service (exposición interna)
+ * 6. HorizontalPodAutoscaler (escalado automático)
+ * 7. ServiceAccount + IRSA (permisos AWS)
+ * 8. Ingress (exposición externa)
+ */
+
+# =============================================================================
+# 1. NAMESPACE
+# =============================================================================
+
+# Los namespaces aíslan recursos dentro del cluster
+# Útil para separar dev/staging/prod o por equipo/proyecto
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: microservices
+  labels:
+    name: microservices
+    environment: production
+
+---
+
+# =============================================================================
+# 2. CONFIGMAP - Configuración de la aplicación
+# =============================================================================
+
+# ConfigMaps almacenan configuración NO sensible
+# Se pueden montar como archivos o variables de entorno
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: users-service-config
+  namespace: microservices
+data:
+  # Configuración de la aplicación
+  LOG_LEVEL: "info"
+  PORT: "8080"
+  NODE_ENV: "production"
+  
+  # URLs de servicios internos
+  ORDERS_SERVICE_URL: "http://orders-service:8080"
+  PRODUCTS_SERVICE_URL: "http://products-service:8080"
+  
+  # Configuración de base de datos (sin credenciales)
+  DB_HOST: "microservices-prod-users.xxxxx.eu-west-1.rds.amazonaws.com"
+  DB_PORT: "5432"
+  DB_NAME: "usersdb"
+  DB_SSL_MODE: "require"
+  
+  # Configuración de Redis
+  REDIS_HOST: "microservices-prod-redis.xxxxx.cache.amazonaws.com"
+  REDIS_PORT: "6379"
+  
+  # Configuración de Kafka
+  KAFKA_BROKERS: "b-1.microservices-prod.xxxxx.kafka.eu-west-1.amazonaws.com:9092,b-2.microservices-prod.xxxxx.kafka.eu-west-1.amazonaws.com:9092"
+  KAFKA_CLIENT_ID: "users-service"
+  KAFKA_GROUP_ID: "users-service-group"
+  
+  # Feature flags
+  ENABLE_METRICS: "true"
+  ENABLE_TRACING: "true"
+  ENABLE_PROFILING: "false"
+  
+  # Archivo de configuración completo (opcional)
+  config.yaml: |
+    server:
+      port: 8080
+      timeout: 30s
+    
+    database:
+      max_connections: 100
+      idle_connections: 10
+      connection_lifetime: 3600s
+    
+    cache:
+      ttl: 3600
+      max_size: 1000
+    
+    api:
+      rate_limit: 1000
+      rate_window: 60s
+
+---
+
+# =============================================================================
+# 3. SECRET - Credenciales sensibles
+# =============================================================================
+
+# Secrets almacenan datos sensibles (passwords, API keys)
+# IMPORTANTE: En producción, usar External Secrets Operator
+# para sincronizar con AWS Secrets Manager
+apiVersion: v1
+kind: Secret
+metadata:
+  name: users-service-secrets
+  namespace: microservices
+type: Opaque
+stringData:
+  # Credenciales de base de datos
+  # NOTA: Estos valores deben venir de AWS Secrets Manager
+  DB_USERNAME: "admin"
+  DB_PASSWORD: "CHANGE_ME_IN_PRODUCTION"
+  
+  # API Keys de servicios externos
+  STRIPE_SECRET_KEY: "sk_live_xxxxx"
+  SENDGRID_API_KEY: "SG.xxxxx"
+  JWT_SECRET: "super-secret-jwt-key"
+  
+  # Credenciales de servicios AWS (alternativa a IRSA)
+  # AWS_ACCESS_KEY_ID: "AKIAXXXXX"
+  # AWS_SECRET_ACCESS_KEY: "xxxxx"
+
+---
+
+# =============================================================================
+# 4. DEPLOYMENT - La aplicación
+# =============================================================================
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: users-service
+  namespace: microservices
+  labels:
+    app: users-service
+    version: v1.0.0
+    component: backend
+    tier: application
+spec:
+  # Número de réplicas - el HPA ajustará esto automáticamente
+  replicas: 3
+  
+  # Strategy de despliegue - RollingUpdate para zero-downtime
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1        # Permite 1 pod extra durante el update
+      maxUnavailable: 0  # Nunca bajes pods antes de que los nuevos estén ready
+  
+  # Selector para identificar los pods gestionados por este deployment
+  selector:
+    matchLabels:
+      app: users-service
+  
+  # Template de los pods
+  template:
+    metadata:
+      labels:
+        app: users-service
+        version: v1.0.0
+      annotations:
+        # Prometheus scraping
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+        prometheus.io/path: "/metrics"
+    
+    spec:
+      # ServiceAccount con permisos AWS via IRSA
+      serviceAccountName: users-service
+      
+      # Security context a nivel de pod
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        fsGroup: 1000
+      
+      # Topology spread para distribuir pods entre zonas
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: users-service
+      
+      # Init containers - se ejecutan antes del container principal
+      initContainers:
+        - name: wait-for-db
+          image: postgres:15-alpine
+          command: ['sh', '-c']
+          args:
+            - |
+              until pg_isready -h $(DB_HOST) -p $(DB_PORT); do
+                echo "Esperando a que PostgreSQL esté listo..."
+                sleep 2
+              done
+              echo "PostgreSQL está listo!"
+          env:
+            - name: DB_HOST
+              valueFrom:
+                configMapKeyRef:
+                  name: users-service-config
+                  key: DB_HOST
+            - name: DB_PORT
+              valueFrom:
+                configMapKeyRef:
+                  name: users-service-config
+                  key: DB_PORT
+      
+      # Containers principales
+      containers:
+        - name: users-service
+          image: 123456789012.dkr.ecr.eu-west-1.amazonaws.com/users-service:v1.0.0
+          imagePullPolicy: Always
+          
+          # Puertos
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+            - name: metrics
+              containerPort: 9090
+              protocol: TCP
+          
+          # Variables de entorno desde ConfigMap
+          envFrom:
+            - configMapRef:
+                name: users-service-config
+            - secretRef:
+                name: users-service-secrets
+          
+          # Variables adicionales
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+          
+          # Recursos - SIEMPRE especificar requests y limits
+          resources:
+            requests:
+              # Lo que el pod necesita garantizado
+              cpu: 250m      # 0.25 cores
+              memory: 512Mi  # 512 MiB
+            limits:
+              # Máximo que puede usar (evita que un pod consuma todos los recursos)
+              cpu: 1000m     # 1 core
+              memory: 1Gi    # 1 GiB
+          
+          # Health checks - MUY IMPORTANTES
+          # Liveness: Si falla, Kubernetes reinicia el pod
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: http
+            initialDelaySeconds: 30  # Esperar 30s después del start
+            periodSeconds: 10        # Chequear cada 10s
+            timeoutSeconds: 5        # Timeout de 5s
+            failureThreshold: 3      # Reiniciar después de 3 fallos
+          
+          # Readiness: Si falla, el pod se saca del Service
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          
+          # Startup: Para apps que tardan en arrancar
+          startupProbe:
+            httpGet:
+              path: /health/startup
+              port: http
+            initialDelaySeconds: 0
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 30  # 30 * 10s = 5 minutos max para arrancar
+          
+          # Volúmenes montados
+          volumeMounts:
+            - name: config-volume
+              mountPath: /app/config
+              readOnly: true
+            - name: cache
+              mountPath: /app/cache
+            - name: tmp
+              mountPath: /tmp
+          
+          # Security context a nivel de container
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+        
+        # Sidecar container para logs (opcional)
+        - name: log-forwarder
+          image: fluent/fluent-bit:2.0
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 100m
+              memory: 128Mi
+          volumeMounts:
+            - name: varlog
+              mountPath: /var/log
+      
+      # Volúmenes
+      volumes:
+        - name: config-volume
+          configMap:
+            name: users-service-config
+        - name: cache
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+        - name: varlog
+          emptyDir: {}
+
+---
+
+# =============================================================================
+# 5. SERVICE - Exposición interna
+# =============================================================================
+
+# Service expone los pods dentro del cluster
+# Otros microservicios pueden acceder via DNS: users-service.microservices.svc.cluster.local
+apiVersion: v1
+kind: Service
+metadata:
+  name: users-service
+  namespace: microservices
+  labels:
+    app: users-service
+spec:
+  # ClusterIP: solo accesible dentro del cluster
+  # LoadBalancer: crea un AWS ELB
+  # NodePort: expone en un puerto de cada nodo
+  type: ClusterIP
+  
+  # Session affinity (sticky sessions)
+  sessionAffinity: None
+  
+  # Selector de pods
+  selector:
+    app: users-service
+  
+  ports:
+    - name: http
+      protocol: TCP
+      port: 8080        # Puerto del Service
+      targetPort: http  # Puerto del container (8080)
+    - name: metrics
+      protocol: TCP
+      port: 9090
+      targetPort: metrics
+
+---
+
+# =============================================================================
+# 6. HORIZONTAL POD AUTOSCALER
+# =============================================================================
+
+# HPA escala automáticamente el número de pods basado en métricas
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: users-service-hpa
+  namespace: microservices
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: users-service
+  
+  # Rango de réplicas
+  minReplicas: 3   # Mínimo para HA
+  maxReplicas: 20  # Máximo para controlar costos
+  
+  # Métricas para escalar
+  metrics:
+    # CPU - escala cuando el uso promedio supera el 70%
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+    
+    # Memoria - escala cuando el uso promedio supera el 80%
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: 80
+    
+    # Métrica custom de Prometheus (requiere metrics adapter)
+    # Ejemplo: escalar basado en requests por segundo
+    - type: Pods
+      pods:
+        metric:
+          name: http_requests_per_second
+        target:
+          type: AverageValue
+          averageValue: "1000"
+  
+  # Comportamiento de escalado
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 60  # Esperar 60s antes de escalar up
+      policies:
+        - type: Percent
+          value: 50        # Aumentar max 50% de pods
+          periodSeconds: 60
+        - type: Pods
+          value: 2         # O máximo 2 pods
+          periodSeconds: 60
+      selectPolicy: Max    # Usar la política más agresiva
+    
+    scaleDown:
+      stabilizationWindowSeconds: 300  # Esperar 5min antes de escalar down
+      policies:
+        - type: Percent
+          value: 10        # Reducir max 10% de pods
+          periodSeconds: 60
+        - type: Pods
+          value: 1         # O máximo 1 pod
+          periodSeconds: 60
+      selectPolicy: Min    # Usar la política más conservadora
+
+---
+
+# =============================================================================
+# 7. SERVICE ACCOUNT + IAM ROLE (IRSA)
+# =============================================================================
+
+# ServiceAccount para el pod
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: users-service
+  namespace: microservices
+  annotations:
+    # IRSA: asociar con rol IAM de AWS
+    eks.amazonaws.com/role-arn: arn:aws:iam::123456789012:role/users-service-role
+
+---
+
+# =============================================================================
+# 8. INGRESS - Exposición externa
+# =============================================================================
+
+# Ingress expone el servicio al exterior via ALB (Application Load Balancer)
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: users-service-ingress
+  namespace: microservices
+  annotations:
+    # AWS Load Balancer Controller annotations
+    kubernetes.io/ingress.class: alb
+    alb.ingress.kubernetes.io/scheme: internet-facing
+    alb.ingress.kubernetes.io/target-type: ip
+    
+    # SSL/TLS
+    alb.ingress.kubernetes.io/certificate-arn: arn:aws:acm:eu-west-1:123456789012:certificate/xxxxx
+    alb.ingress.kubernetes.io/ssl-policy: ELBSecurityPolicy-TLS-1-2-2017-01
+    alb.ingress.kubernetes.io/listen-ports: '[{"HTTP": 80}, {"HTTPS": 443}]'
+    alb.ingress.kubernetes.io/ssl-redirect: '443'
+    
+    # Health check
+    alb.ingress.kubernetes.io/healthcheck-path: /health/ready
+    alb.ingress.kubernetes.io/healthcheck-interval-seconds: '15'
+    alb.ingress.kubernetes.io/healthcheck-timeout-seconds: '5'
+    alb.ingress.kubernetes.io/healthy-threshold-count: '2'
+    alb.ingress.kubernetes.io/unhealthy-threshold-count: '2'
+    
+    # Tags
+    alb.ingress.kubernetes.io/tags: Environment=production,Service=users-service
+    
+    # WAF
+    alb.ingress.kubernetes.io/wafv2-acl-arn: arn:aws:wafv2:eu-west-1:123456789012:regional/webacl/xxxxx
+    
+    # Logging
+    alb.ingress.kubernetes.io/load-balancer-attributes: access_logs.s3.enabled=true,access_logs.s3.bucket=my-alb-logs
+
+spec:
+  rules:
+    - host: api.miempresa.com
+      http:
+        paths:
+          - path: /users
+            pathType: Prefix
+            backend:
+              service:
+                name: users-service
+                port:
+                  number: 8080
+
+---
+
+# =============================================================================
+# 9. POD DISRUPTION BUDGET
+# =============================================================================
+
+# PDB asegura que un mínimo de pods estén disponibles durante disrupciones
+# (updates, node drains, etc)
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: users-service-pdb
+  namespace: microservices
+spec:
+  minAvailable: 2  # Siempre mantener al menos 2 pods disponibles
+  selector:
+    matchLabels:
+      app: users-service
+
+---
+
+# =============================================================================
+# 10. NETWORK POLICY
+# =============================================================================
+
+# NetworkPolicy controla el tráfico de red entre pods
+# Implementa segmentación a nivel de red dentro del cluster
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: users-service-netpol
+  namespace: microservices
+spec:
+  podSelector:
+    matchLabels:
+      app: users-service
+  
+  policyTypes:
+    - Ingress
+    - Egress
+  
+  # Tráfico entrante permitido
+  ingress:
+    # Permitir desde otros microservicios
+    - from:
+        - podSelector:
+            matchLabels:
+              tier: application
+      ports:
+        - protocol: TCP
+          port: 8080
+    
+    # Permitir desde ingress controller
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              name: kube-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: aws-load-balancer-controller
+      ports:
+        - protocol: TCP
+          port: 8080
+  
+  # Tráfico saliente permitido
+  egress:
+    # Permitir DNS
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+    
+    # Permitir a otros microservicios
+    - to:
+        - podSelector:
+            matchLabels:
+              tier: application
+    
+    # Permitir a servicios AWS (RDS, ElastiCache, etc)
+    - to:
+        - namespaceSelector: {}
+      ports:
+        - protocol: TCP
+          port: 5432  # PostgreSQL
+        - protocol: TCP
+          port: 6379  # Redis
+        - protocol: TCP
+          port: 9092  # Kafka
+    
+    # Permitir HTTPS a internet (para APIs externas)
+    - to:
+        - namespaceSelector: {}
+      ports:
+        - protocol: TCP
+          port: 443

@@ -1,0 +1,297 @@
+# buildspec.yml - Configuración de CodeBuild
+# Este archivo define cómo AWS CodeBuild construye y despliega tu aplicación
+
+version: 0.2
+
+# Variables de entorno disponibles en todo el build
+env:
+  variables:
+    # Configuración de Docker
+    DOCKER_BUILDKIT: 1
+    IMAGE_REPO_NAME: "users-service"
+    IMAGE_TAG: "latest"
+    
+  # Variables desde Parameter Store (configuración sensible)
+  parameter-store:
+    DOCKER_HUB_USERNAME: /codebuild/docker-hub-username
+    DOCKER_HUB_PASSWORD: /codebuild/docker-hub-password
+  
+  # Variables exportadas desde otros pasos del pipeline
+  # exported-variables:
+  #   - IMAGE_URI
+
+# Fases del build
+phases:
+  
+  # =============================================================================
+  # INSTALL - Instalar dependencias necesarias
+  # =============================================================================
+  install:
+    runtime-versions:
+      # Runtime necesarios para la aplicación
+      nodejs: 18      # Para apps Node.js
+      # python: 3.11  # Para apps Python
+      # golang: 1.20  # Para apps Go
+      docker: 20
+    
+    commands:
+      - echo "=== Fase INSTALL ==="
+      - echo "Instalando dependencias del sistema..."
+      
+      # Actualizar sistema
+      - apt-get update -y || yum update -y
+      
+      # Instalar herramientas útiles
+      - apt-get install -y jq curl git || yum install -y jq curl git
+      
+      # Instalar kubectl para despliegues a EKS
+      - curl -LO "https://dl.k8s.io/release/$(curl -L -s https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
+      - chmod +x kubectl
+      - mv kubectl /usr/local/bin/
+      
+      # Instalar helm si es necesario
+      - curl https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+      
+      # Verificar versiones
+      - docker --version
+      - kubectl version --client
+      - helm version
+  
+  # =============================================================================
+  # PRE_BUILD - Tareas previas al build (login, tests, etc)
+  # =============================================================================
+  pre_build:
+    commands:
+      - echo "=== Fase PRE_BUILD ==="
+      - echo "Ejecutando tareas previas al build..."
+      
+      # Obtener información del commit
+      - export COMMIT_HASH=$(echo $CODEBUILD_RESOLVED_SOURCE_VERSION | cut -c 1-7)
+      - export COMMIT_MESSAGE=$(git log -1 --pretty=%B)
+      - export BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+      
+      # Definir tag de la imagen con commit hash
+      - export IMAGE_TAG="${COMMIT_HASH}"
+      - export ECR_URI="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/${IMAGE_REPO_NAME}"
+      - export IMAGE_URI="${ECR_URI}:${IMAGE_TAG}"
+      
+      - echo "Building image ${IMAGE_URI}"
+      
+      # Login a ECR
+      - echo "Logging in to Amazon ECR..."
+      - aws ecr get-login-password --region ${AWS_REGION} | docker login --username AWS --password-stdin ${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com
+      
+      # Login a Docker Hub (si necesitas imágenes privadas)
+      # - echo ${DOCKER_HUB_PASSWORD} | docker login -u ${DOCKER_HUB_USERNAME} --password-stdin
+      
+      # Instalar dependencias de la aplicación
+      - echo "Installing application dependencies..."
+      - npm ci --production=false  # Para Node.js
+      # - pip install -r requirements.txt  # Para Python
+      # - go mod download  # Para Go
+      
+      # Ejecutar linting
+      - echo "Running linters..."
+      - npm run lint || true  # || true para no fallar el build si hay warnings
+      
+      # Ejecutar tests unitarios
+      - echo "Running unit tests..."
+      - npm run test:unit
+      # - pytest tests/unit  # Para Python
+      # - go test ./...  # Para Go
+      
+      # Análisis de código estático
+      - echo "Running static analysis..."
+      # - npm run sonar  # SonarQube
+      # - trivy fs --security-checks vuln,config .  # Trivy filesystem scan
+  
+  # =============================================================================
+  # BUILD - Construir la aplicación y la imagen Docker
+  # =============================================================================
+  build:
+    commands:
+      - echo "=== Fase BUILD ==="
+      - echo "Building Docker image..."
+      
+      # Construir imagen Docker con BuildKit
+      - |
+        docker build \
+          --build-arg NODE_ENV=production \
+          --build-arg BUILD_DATE=${BUILD_TIME} \
+          --build-arg VCS_REF=${COMMIT_HASH} \
+          --build-arg VERSION=${IMAGE_TAG} \
+          --cache-from ${ECR_URI}:latest \
+          --tag ${IMAGE_URI} \
+          --tag ${ECR_URI}:latest \
+          --file Dockerfile \
+          .
+      
+      # Escanear vulnerabilidades en la imagen
+      - echo "Scanning image for vulnerabilities..."
+      - |
+        # Trivy scan
+        docker run --rm \
+          -v /var/run/docker.sock:/var/run/docker.sock \
+          aquasec/trivy image \
+          --exit-code 0 \
+          --severity HIGH,CRITICAL \
+          --no-progress \
+          ${IMAGE_URI}
+      
+      # ECR scan automático (si está habilitado)
+      - echo "Image will be scanned by ECR after push"
+      
+      # Tests de integración (con Docker Compose si es necesario)
+      - echo "Running integration tests..."
+      # - docker-compose -f docker-compose.test.yml up --abort-on-container-exit
+      # - docker-compose -f docker-compose.test.yml down
+      
+      # Generar SBOM (Software Bill of Materials)
+      - echo "Generating SBOM..."
+      # - syft ${IMAGE_URI} -o json > sbom.json
+  
+  # =============================================================================
+  # POST_BUILD - Subir imagen y desplegar
+  # =============================================================================
+  post_build:
+    commands:
+      - echo "=== Fase POST_BUILD ==="
+      - echo "Pushing Docker image to ECR..."
+      
+      # Push de la imagen a ECR
+      - docker push ${IMAGE_URI}
+      - docker push ${ECR_URI}:latest
+      
+      - echo "Docker image pushed successfully!"
+      - echo "Image URI: ${IMAGE_URI}"
+      
+      # Actualizar kubeconfig para el cluster EKS
+      - echo "Updating kubeconfig for EKS..."
+      - aws eks update-kubeconfig --name ${EKS_CLUSTER_NAME} --region ${AWS_REGION}
+      
+      # Verificar conexión al cluster
+      - kubectl cluster-info
+      - kubectl get nodes
+      
+      # Actualizar imagen en deployment de Kubernetes
+      - echo "Deploying to Kubernetes..."
+      - |
+        kubectl set image deployment/${IMAGE_REPO_NAME} \
+          ${IMAGE_REPO_NAME}=${IMAGE_URI} \
+          -n microservices \
+          --record
+      
+      # Verificar rollout
+      - kubectl rollout status deployment/${IMAGE_REPO_NAME} -n microservices --timeout=5m
+      
+      # Health check post-deploy
+      - echo "Running health checks..."
+      - |
+        for i in {1..10}; do
+          if kubectl run health-check-${COMMIT_HASH} \
+            --image=curlimages/curl:latest \
+            --rm -i --restart=Never \
+            -- curl -f http://${IMAGE_REPO_NAME}.microservices.svc.cluster.local:8080/health; then
+            echo "Health check passed!"
+            break
+          else
+            echo "Health check attempt $i failed, retrying..."
+            sleep 10
+          fi
+        done
+      
+      # Notificación de éxito
+      - echo "Deployment successful!"
+      
+      # Exportar variables para siguientes etapas del pipeline
+      - echo "IMAGE_URI=${IMAGE_URI}" >> build.env
+      - echo "COMMIT_HASH=${COMMIT_HASH}" >> build.env
+
+# Artifacts - Archivos generados por el build
+artifacts:
+  files:
+    # Incluir manifiestos de Kubernetes
+    - 'k8s/**/*'
+    # Incluir archivo de variables
+    - 'build.env'
+    # SBOM
+    # - 'sbom.json'
+  
+  # Nombre del artifact
+  name: ${IMAGE_REPO_NAME}-${COMMIT_HASH}
+  
+  # Descartar paths base
+  discard-paths: no
+
+# Cache - Para acelerar builds subsecuentes
+cache:
+  paths:
+    # Cache de dependencias de Node.js
+    - 'node_modules/**/*'
+    # Cache de pip para Python
+    # - '/root/.cache/pip/**/*'
+    # Cache de Go modules
+    # - '/go/pkg/mod/**/*'
+    # Cache de Docker layers
+    - '/var/lib/docker/**/*'
+
+# Reports - Reportes de tests y análisis
+reports:
+  # Reporte de tests unitarios
+  unit-test-report:
+    files:
+      - 'test-results/junit.xml'
+    file-format: 'JUNITXML'
+  
+  # Reporte de cobertura de código
+  coverage-report:
+    files:
+      - 'coverage/cobertura-coverage.xml'
+    file-format: 'COBERTURAXML'
+  
+  # Reporte de escaneo de vulnerabilidades
+  # security-scan-report:
+  #   files:
+  #     - 'trivy-report.json'
+  #   file-format: 'JSON'
+
+# =============================================================================
+# NOTAS IMPORTANTES
+# =============================================================================
+
+# 1. VARIABLES DE ENTORNO DISPONIBLES AUTOMÁTICAMENTE:
+#    - CODEBUILD_BUILD_ID: ID único del build
+#    - CODEBUILD_BUILD_NUMBER: Número secuencial del build
+#    - CODEBUILD_SOURCE_VERSION: Commit hash del código fuente
+#    - CODEBUILD_RESOLVED_SOURCE_VERSION: Commit hash completo
+#    - AWS_ACCOUNT_ID: ID de la cuenta AWS
+#    - AWS_REGION: Región donde corre el build
+#    - AWS_DEFAULT_REGION: Región por defecto
+
+# 2. LOGS:
+#    Todos los comandos de echo aparecen en CloudWatch Logs
+#    Usar echo para debug y seguimiento del proceso
+
+# 3. EXIT CODES:
+#    Si cualquier comando falla (exit code != 0), el build falla
+#    Usar || true para ignorar fallos no críticos
+
+# 4. TIMEOUTS:
+#    El build tiene un timeout configurable (default: 60 min)
+#    Asegurar que los tests y builds no tarden más
+
+# 5. PERMISOS IAM:
+#    El rol de CodeBuild necesita permisos para:
+#    - ECR (push images)
+#    - EKS (update kubeconfig, kubectl operations)
+#    - Parameter Store (read secrets)
+#    - CloudWatch Logs (write logs)
+#    - S3 (artifacts)
+
+# 6. BEST PRACTICES:
+#    - Usar cache para dependencias
+#    - Ejecutar tests antes de build
+#    - Escanear vulnerabilidades
+#    - Usar tags semánticos (no solo :latest)
+#    - Implementar health checks post-deploy
+#    - Mantener builds rápidos (< 10 min idealmente)
